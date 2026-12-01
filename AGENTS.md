@@ -14,7 +14,8 @@ here` boots a microVM sharing $PWD at /shared running a coding agent.
 file is how we work on it.
 The old shell-script implementation is gone from the tree entirely.
 
-Licence: none committed yet — BSL 1.1 is the plan; the fields (licensor,
+Licence: Boost-1.0 currently committed in `LICENSE` (operator's call on
+55bb722); the plan remains a move to BSL 1.1 — the fields (licensor,
 change date, change license, use grant) are the operator's call.
 
 ## Code style
@@ -102,6 +103,33 @@ for CI). This box has no /dev/kvm: tests run under TCG at 2 cores /
 ~4GB — boots take 2–3 minutes, WG handshakes are slow. Be patient:
 when waiting on long builds or boots, use sleep loops; never poll
 aggressively; background long runs and wait for the notification.
+
+## Rootfs flavors
+
+One artifact version carries EVERY rootfs flavor (`rootfs-debian.squashfs`,
+`rootfs-arch.squashfs`); flavor is chosen at boot: `--rootfs` flag > env
+config > global config > debian. `env create --rootfs X`, first-start
+wizard seeds the default env's flavor.
+
+Arch recipe facts (paid for in failed builds — do not relearn):
+- `base` is a METAPACKAGE with NO kernel in it (pacman 6 retired groups;
+  `pacman -Sgq base` → "group not found" is not db corruption, and the
+  kernel was never a group member — installers add `linux` deliberately);
+- `pacman -r` does NOT unpack `%config` files (pacman.conf) into the
+  target, and relocates DBPath under the sysroot (`-Sy` must run against
+  the target); copy host pacman.conf + mirrorlist afterwards (pacstrap
+  does the same — that is why it exists);
+- `--hookdir` is ADDITIVE: default hooks always run, chrooted by alpm;
+  pre-mknod `/dev` nodes in the target or hooks fail on `/dev/null`;
+- arch-install-scripts v32 pacstrap always chroots and mounts devtmpfs —
+  unusable in a docker build container; drive pacman directly;
+- `pacman-key --populate` uses `/dev/fd` (bash process substitution) —
+  run it HOST-side against `--gpgdir <target>/etc/pacman.d/gnupg`;
+- the archlinux base image is digest-pinned (package set floats).
+
+Checkout-side script modes matter: docker builds from a checkout COPY the
+bits (new scripts landed 644 → exit 126); `builder/recipes_test.go`
+guards both staged and checkout modes.
 
 ## Testing discipline
 

@@ -63,6 +63,18 @@ func (w *wizard) askInt(label string, def int) int {
 	}
 }
 
+// askRootfs loops over the distro names until the answer is a known
+// flavor; every call site passes def from the global config.
+func (w *wizard) askRootfs(label, def string) string {
+	for {
+		v := w.ask(label+" ("+strings.Join(rootfsFlavors, "/")+")", def)
+		if validRootfs(v) {
+			return v
+		}
+		fmt.Fprintln(w.out, "  please choose one of: "+strings.Join(rootfsFlavors, ", "))
+	}
+}
+
 // yes asks a [y/N] question; only "y" accepts.
 func (w *wizard) yes(prompt string) bool {
 	return strings.ToLower(w.ask(prompt, "y/N")) == "y"

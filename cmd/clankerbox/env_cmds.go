@@ -62,6 +62,7 @@ func envCreateCmd() *cli.Command {
 		ArgsUsage: "NAME",
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "agent", Usage: "agent to run by default; never prompted when given"},
+			&cli.StringFlag{Name: "rootfs", Usage: "guest distro (debian, arch); never prompted when given"},
 			&cli.StringFlag{Name: "memory", Usage: "guest memory, e.g. 2G; never prompted when given"},
 			&cli.IntFlag{Name: "smp", Usage: "guest cores; never prompted when given"},
 			&cli.StringFlag{Name: "disk", Usage: "upper disk virtual size, e.g. 8G; never prompted when given"},
@@ -80,7 +81,8 @@ func envCreateCmd() *cli.Command {
 			if envExists(name) {
 				return fmt.Errorf("environment %q already exists", name)
 			}
-			if _, err := loadConfig(); err != nil { // validate global config early
+			cfg, err := loadConfig() // also validates the global config early
+			if err != nil {
 				return err
 			}
 			base, err := currentVersion()
@@ -92,13 +94,13 @@ func envCreateCmd() *cli.Command {
 			// stdin would buffer-read past one prompt and swallow the
 			// next answer.
 			w := newWizard()
-			spec, err := askEnvSpec(cmd, w)
+			spec, err := askEnvSpec(cmd, w, cfg)
 			if err != nil {
 				return err
 			}
 			setDefault := askSetDefault(cmd, w)
 
-			ec := &EnvConfig{Agent: spec.agent, Memory: spec.memory, SMP: spec.smp, Disk: spec.disk}
+			ec := &EnvConfig{Agent: spec.agent, Rootfs: spec.rootfs, Memory: spec.memory, SMP: spec.smp, Disk: spec.disk}
 			if err := saveEnvConfig(name, ec); err != nil {
 				return err
 			}
@@ -117,23 +119,25 @@ func envCreateCmd() *cli.Command {
 			if setDefault {
 				suffix = ", default_env set"
 			}
-			fmt.Printf("clankerbox: environment %q created (agent=%q memory=%s cores=%d disk=%s base=%s%s)\n",
-				name, spec.agent, spec.memory, spec.smp, spec.disk, shortHash(base), suffix)
+			fmt.Printf("clankerbox: environment %q created (agent=%q rootfs=%s memory=%s cores=%d disk=%s base=%s%s)\n",
+				name, spec.agent, spec.rootfs, spec.memory, spec.smp, spec.disk, shortHash(base), suffix)
 			return nil
 		},
 	}
 }
 
 type envSpec struct {
-	agent, memory, disk string
-	smp                 int
+	agent, rootfs, memory, disk string
+	smp                         int
 }
 
 // askEnvSpec takes flag values, fills gaps with wizard prompts when the
-// terminal allows it, then applies host-aware defaults and validates.
-func askEnvSpec(cmd *cli.Command, w *wizard) (*envSpec, error) {
+// terminal allows it, then applies host-aware defaults (the global config
+// answers for anything left unset) and validates.
+func askEnvSpec(cmd *cli.Command, w *wizard, cfg *Config) (*envSpec, error) {
 	s := &envSpec{
 		agent:  cmd.String("agent"),
+		rootfs: cmd.String("rootfs"),
 		memory: cmd.String("memory"),
 		smp:    int(cmd.Int("smp")),
 		disk:   cmd.String("disk"),
@@ -141,6 +145,9 @@ func askEnvSpec(cmd *cli.Command, w *wizard) (*envSpec, error) {
 	if w.tty && !cmd.Bool("defaults") {
 		if !cmd.IsSet("agent") {
 			s.agent = w.ask("Agent", "opencode")
+		}
+		if !cmd.IsSet("rootfs") {
+			s.rootfs = w.askRootfs("Rootfs", cfg.Rootfs)
 		}
 		if !cmd.IsSet("memory") {
 			s.memory = w.askSize("Memory", defaultMemory())
@@ -151,6 +158,12 @@ func askEnvSpec(cmd *cli.Command, w *wizard) (*envSpec, error) {
 		if !cmd.IsSet("disk") {
 			s.disk = w.askSize("Disk", "8G")
 		}
+	}
+	if s.rootfs == "" {
+		s.rootfs = cfg.Rootfs // inherit what the global config chose
+	}
+	if !validRootfs(s.rootfs) {
+		return nil, fmt.Errorf("rootfs %q must be one of: %s", s.rootfs, strings.Join(rootfsFlavors, ", "))
 	}
 	if s.memory == "" {
 		s.memory = defaultMemory()
@@ -230,8 +243,8 @@ func envListCmd() *cli.Command {
 				if envNameFor(nil, cfg) == n {
 					def = " (default)"
 				}
-				fmt.Printf("%-16s agent=%-12s mem=%-5s cores=%-2d disk=%-4s base=%s%s\n",
-					n, quoteEmpty(ec.Agent), orDefault(ec.Memory, cfg.Memory),
+				fmt.Printf("%-16s agent=%-12s rootfs=%-6s mem=%-5s cores=%-2d disk=%-4s base=%s%s\n",
+					n, quoteEmpty(ec.Agent), orDefault(ec.Rootfs, cfg.Rootfs), orDefault(ec.Memory, cfg.Memory),
 					orDefaultI(ec.SMP, cfg.SMP), orDefault(ec.Disk, cfg.Disk), base, def)
 			}
 			return nil
@@ -265,6 +278,7 @@ func envShowCmd() *cli.Command {
 			eff := mergeEnv(cfg, ec)
 			fmt.Printf("environment: %s\n", name)
 			fmt.Printf("  agent:   %s\n", quoteEmpty(eff.Agent))
+			fmt.Printf("  rootfs:  %s\n", eff.Rootfs)
 			fmt.Printf("  memory:  %s\n", eff.Memory)
 			fmt.Printf("  cores:   %d\n", eff.SMP)
 			fmt.Printf("  disk:    %s (%s)\n", eff.Disk, envDiskPath(name))
@@ -325,8 +339,8 @@ func envEditCmd() *cli.Command {
 				return err
 			}
 			eff := mergeEnv(cfg, ec)
-			fmt.Printf("clankerbox: environment %q now agent=%q memory=%s cores=%d disk=%s\n",
-				name, quoteEmpty(eff.Agent), eff.Memory, eff.SMP, eff.Disk)
+			fmt.Printf("clankerbox: environment %q now agent=%q rootfs=%s memory=%s cores=%d disk=%s\n",
+				name, quoteEmpty(eff.Agent), eff.Rootfs, eff.Memory, eff.SMP, eff.Disk)
 			if ec.Disk != "" && preErr == nil && ec.Disk != pre.Disk {
 				fmt.Println("clankerbox: note: existing disks keep their size; rebase recreates the disk at the new size")
 			}

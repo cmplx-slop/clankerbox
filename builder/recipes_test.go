@@ -21,6 +21,15 @@ func TestCompleteEmbed(t *testing.T) {
 			continue
 		}
 		want[n] = false
+		if n != "Dockerfile" {
+			// checkout modes matter too: developer (and harness) builds run
+			// docker from this directory, where COPY preserves these bits
+			if fi, err := d.Info(); err != nil {
+				t.Fatal(err)
+			} else if fi.Mode().Perm()&0o111 == 0 {
+				t.Errorf("%s is not executable in the checkout (exit 126 in-image)", n)
+			}
+		}
 	}
 	for _, f := range Files() {
 		want[f.Name] = true

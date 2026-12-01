@@ -101,7 +101,7 @@ func buildArtifacts() (string, error) {
 	if err := os.MkdirAll(partial, 0o755); err != nil {
 		return "", err
 	}
-	for _, name := range []string{"vmlinux", "rootfs.squashfs", "initrd.cpio"} {
+	for _, name := range []string{"vmlinux", "rootfs-debian.squashfs", "rootfs-arch.squashfs", "initrd.cpio"} {
 		if err := fileInto(partial, filepath.Join(staging, name)); err != nil {
 			_ = os.RemoveAll(partial)
 			return "", err
@@ -133,7 +133,7 @@ func installed(verDir string) bool {
 	if !fileExists(filepath.Join(verDir, ".done")) {
 		return false
 	}
-	for _, name := range []string{"vmlinux", "rootfs.squashfs", "initrd.cpio"} {
+	for _, name := range []string{"vmlinux", "rootfs-debian.squashfs", "rootfs-arch.squashfs", "initrd.cpio"} {
 		if !fileExists(filepath.Join(verDir, name)) {
 			return false
 		}
@@ -198,6 +198,9 @@ const starterConfig = `# clankerbox
 memory = "2G"
 smp = 4
 disk = "8G"
+
+# guest distribution for the read-only root: "debian" or "arch"
+rootfs = "debian"
 
 # default agent for clankerbox here (opencode, claude-code, codex, pi, …)
 agent = ""

@@ -37,13 +37,16 @@ clankerbox here      # first run builds the artifacts, then boots
 
 An *env* is a named, persistent guest filesystem pinned to the artifact
 version it was created from — install things once, keep them across boots,
-and upgrades never mutate an env behind its back.
+and upgrades never mutate an env behind its back. The read-only guest root
+comes in two flavors, **Debian** (default) and **Arch**, chosen per env at
+creation (the first start asks you for the default env).
 
 ```bash
 clankerbox env create go        # wizard, or all flags for scripting
+clankerbox env create archy --rootfs arch
 clankerbox env list
 clankerbox env show go
-clankerbox env edit go          # per-env config (agent, memory, cores, disk, network)
+clankerbox env edit go          # per-env config (agent, rootfs, memory, cores, disk, network)
 clankerbox env rebase go        # move onto a new artifact version
 clankerbox env default go       # plain `clankerbox here` uses it
 clankerbox env rm go
@@ -73,4 +76,6 @@ Pre-release software: expect rough edges.
   facts; every claim there is normative and matched to the code.
 - [`AGENTS.md`](AGENTS.md) — engineering working rules for humans and agents.
 
-License: not yet declared (BSL 1.1 planned).
+License: Boost Software License 1.0 (`LICENSE`). A move to BSL 1.1 is the
+standing plan; the fields (licensor, change date, change license, use
+grant) remain the operator's call.

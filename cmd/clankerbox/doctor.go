@@ -90,12 +90,17 @@ func (d *doctor) qemu() {
 }
 
 func (d *doctor) artifacts() {
-	a, err := resolveArtifacts()
+	a, err := resolveArtifacts(rootfsFlavors[0])
 	if err != nil {
 		d.check(false, "build artifacts", "the first clankerbox here builds them, or run clankerbox update")
 		return
 	}
 	fmt.Printf("ok   artifacts at version %s\n", shortHash(a.Hash))
+	for _, f := range rootfsFlavors[1:] { // the probe above covered [0]
+		if _, err := resolveArtifactsFor(a.Hash, f); err != nil {
+			d.warn(false, fmt.Sprintf("rootfs flavor %q missing from %s", f, shortHash(a.Hash)), "clankerbox update (versions predating this flavor lack it)")
+		}
+	}
 }
 
 // envs: pinned versions must still exist; skew is a warning, a missing
@@ -108,9 +113,22 @@ func (d *doctor) envs() {
 	cur, curErr := currentVersion()
 	for _, n := range names {
 		m, _ := loadEnvMeta(n)
+		ec, err := loadEnvConfig(n)
+		if ec == nil {
+			ec = &EnvConfig{} // load error below still gets probed with defaults
+		}
+		if err != nil {
+			d.check(false, fmt.Sprintf("env %s config unreadable: %v", n, err), "clankerbox env edit "+n)
+		} else if verr := ec.validate(); verr != nil {
+			d.check(false, fmt.Sprintf("env %s config: %v", n, verr), "clankerbox env edit "+n)
+		}
+		flavor := ec.Rootfs
+		if !validRootfs(flavor) { // invalid/empty: probe with the default, the FAIL above already says why
+			flavor = rootfsFlavors[0]
+		}
 		if m == nil || m.Base == "" {
 			d.warn(false, fmt.Sprintf("env %s has no version pin", n), "clankerbox env rebase "+n)
-		} else if _, err := resolveArtifactsFor(m.Base); err != nil {
+		} else if _, err := resolveArtifactsFor(m.Base, flavor); err != nil {
 			d.check(false, fmt.Sprintf("env %s pinned to missing version %s", n, shortHash(m.Base)), "clankerbox update, then clankerbox env rebase "+n)
 		} else if curErr == nil && m.Base != cur {
 			d.warn(false, fmt.Sprintf("env %s pinned to %s (newest %s)", n, shortHash(m.Base), shortHash(cur)), "clankerbox env rebase "+n)
@@ -147,7 +165,7 @@ func (d *doctor) network() {
 // first run cannot bootstrap, which is a FAIL; once artifacts exist it
 // softens to a WARN.
 func (d *doctor) builder() {
-	_, haveArtifacts := resolveArtifactsOK()
+	_, haveArtifacts := resolveArtifactsOK(rootfsFlavors[0])
 	w := d.warn
 	label := "docker + buildx (to build/rebuild artifacts)"
 	if !haveArtifacts {
@@ -182,7 +200,7 @@ func versionCmd() *cli.Command {
 		Usage: "print CLI version and active artifact version",
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			fmt.Printf("clankerbox %s\n", version)
-			if a, err := resolveArtifacts(); err == nil {
+			if a, err := resolveArtifacts(rootfsFlavors[0]); err == nil {
 				fmt.Printf("artifacts: %s\n", a.Hash)
 			}
 			return nil

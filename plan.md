@@ -52,16 +52,20 @@ carry the evidence and the open edges.
 | Artifact | From | Notes |
 |---|---|---|
 | `vmlinux` | kernel **v6.18** (`git.kernel.org` stable tree, depth-1 clone; ref pinned in `builder/kernel.sh`) | base config = Firecracker's CI microvm config **pinned by tag (`v1.18.0`) and sha256**; `force_y` + post-build check force built-in `VIRTIO, VIRTIO_MMIO, VIRTIO_MMIO_CMDLINE_DEVICES, NET_9P, NET_9P_VIRTIO, 9P_FS, SQUASHFS(+XZ), EXT4_FS, OVERLAY_FS` — `make vmlinux` only, **no modules exist**, so a silently dropped symbol means an unmountable share (the build fails loudly instead). `panic=1` rides the kernel cmdline, not the config |
-| `rootfs.squashfs` | `mmdebstrap trixie --variant=minbase` (+ `systemd-sysv, ca-certificates, iproute2, iputils-ping, udev, isc-dhcp-client, ifupdown, dbus, curl, git, nano, procps`) | built straight to squashfs, no intermediate dir; guest shaping (autologin, entry script, fstab, interfaces) all in `builder/squashfs-postinstall.sh`. **No agents preinstalled** — that's M3 |
+| `rootfs-debian.squashfs` | `mmdebstrap trixie --variant=minbase` (+ `systemd-sysv, ca-certificates, iproute2, iputils-ping, udev, isc-dhcp-client, ifupdown, dbus, curl, git, nano, procps`) | built straight to squashfs, no intermediate dir; guest shaping (autologin, entry script, fstab) is shared via `builder/guest-shape.sh`, Debian's network plane (ifupdown) in `builder/squashfs-postinstall.sh`. **No agents preinstalled** — that's M3 |
+| `rootfs-arch.squashfs` | `pacman -r` install of the **`base` metapackage** (no kernel in it) + `curl, git, iproute2, iputils, procps-ng`, on the **digest-pinned** `archlinux` image (`builder/rootfs-arch.sh`) | network plane = systemd-networkd (`builder/arch-postinstall.sh`); boot-critical units (udevd, networkd) linked by hand. Base image digest-pinned, package set floats with the mirror at bake time (Arch is rolling) — env pins keep a guest's root static under that |
 | e2fsprogs | source, pinned + sha256-pinned in `builder/e2fsprogs.sh` (1.47.2) | `LDFLAGS=-static` (static glibc): `mke2fs`, `tune2fs`, `e2fsck` go into the initramfs; busybox's applets are not enough (see journal facts) |
 | `initrd.cpio` | static busybox + the static e2fsprogs + `/init` from `builder/initramfs-init` (newc cpio, `builder/initramfs.sh`) | no kernel modules inside — drivers are built into our kernel; the init's `modprobe` lines are no-ops there and a lifeline for a distro kernel |
 | `clankerbox` | `CGO_ENABLED=0 go install github.com/cmplx-slop/clankerbox/cmd/clankerbox` | version stamped by the go toolchain's VCS/module info |
 | vmgate | **Go module dependency** (`github.com/cmplx-slop/vmgate`, pinned in `go.mod`), compiled into the CLI | not vendored, not a separate process |
 
-Builder layout: `builder/Dockerfile` is wiring only (four stages: kernel,
-rootfs, e2fsprogs, initramfs consuming e2fsprogs' output; exported with
-`buildx --output`, nothing loaded into the image store — the CLI is not
-built in Docker, it is the binary driving the build). The kernel and
+Builder layout: `builder/Dockerfile` is wiring only (five stages: kernel,
+two rootfs flavors, e2fsprogs, initramfs consuming e2fsprogs' output;
+exported with `buildx --output`, nothing loaded into the image store — the
+CLI is not built in Docker, it is the binary driving the build). One
+version carries **all** rootfs flavors: the artifact hash covers every
+recipe, so flavor is chosen at boot (flag > env > global config), not per
+version. The kernel and
 e2fsprogs stages build on source trees + ccache in buildkit **cache mounts
 inside the named buildx builder** (`CLANKERBOX_BUILDER`, default
 `clankerbox`) — nothing in the CLI clears those caches (`prune` GCs
@@ -90,7 +94,7 @@ An **env** = a named, persistent, version-pinned guest filesystem.
 
 | What | Disk | Use |
 |---|---|---|
-| `default` | `envs/default/disk.qcow2` | auto-created on first plain `here`; plain `here` boots it |
+| `default` | `envs/default/disk.qcow2` | auto-created on first plain `here` (its rootfs flavor is asked on a TTY then); plain `here` boots it |
 | named (`go`, `js`, …) | `envs/<name>/disk.qcow2` | created by `env create` (wizard or flags) |
 | `--ephemeral` | `runs/<id>/disk.img` (raw, sparse) | throwaway guest state; gone with the run dir |
 
@@ -107,6 +111,7 @@ fail loudly):
 
 ```toml
 default_env = ""     # env used without -e; "" -> "default"
+rootfs = "debian"    # guest distro for the read-only root: debian | arch
 memory = "2G"        # qemu -m; >=128M, warn above host RAM
 smp = 4              # qemu -smp
 disk = "8G"          # upper virtual size (env disks keep their created size)
@@ -131,7 +136,8 @@ host_addr = "127.0.0.1"
 host_port = 11434
 ```
 
-`~/.config/clankerbox/envs/<name>.toml` layers over it (`agent`, `memory`,
+`~/.config/clankerbox/envs/<name>.toml` layers over it (`agent`, `rootfs`,
+`memory`,
 `smp`, `disk`, `apt_packages` (decoded, consumed in M3), and a
 `[network]` section that **merges field by field**: set scalars override,
 list entries append — the merge is one-way (an env cannot undo a global
@@ -142,10 +148,10 @@ names so upstream docs transfer.
 
 | Command | Effect |
 |---|---|
-| `clankerbox here [-e env] [--memory/--smp/--disk] [--no-net] [--ephemeral] [--agent A] [cmd…]` | boot with `$PWD` at `/shared`, run `cmd` (or the agent from config); exit code propagates |
+| `clankerbox here [-e env] [--memory/--smp/--disk] [--rootfs R] [--no-net] [--ephemeral] [--agent A] [cmd…]` | boot with `$PWD` at `/shared`, run `cmd` (or the agent from config); exit code propagates |
 | `clankerbox shell [-e env …]` | boot and drop into `bash -l` on the serial console |
-| `clankerbox env create NAME [flags]` | wizard on a TTY (flags override, `--defaults` silences); qcow2 + config + `meta` pin; `--default` sets `default_env` |
-| `clankerbox env list` | name, agent, mem, cores, disk, pin (`(outdated)` vs current) |
+| `clankerbox env create NAME [flags]` | wizard on a TTY (flags override, `--defaults` silences); qcow2 + config + `meta` pin; `--rootfs debian\|arch` picks the guest distro; `--default` sets `default_env` |
+| `clankerbox env list` | name, agent, rootfs, mem, cores, disk, pin (`(outdated)` vs current) |
 | `clankerbox env show NAME` | effective merged config incl. network |
 | `clankerbox env edit NAME` | `$VISUAL`/`$EDITOR` on the env file, validate on save |
 | `clankerbox env rm NAME [--force]` | lock probe (refuses if a VM owns the env), confirmation (refuses without one when not a TTY unless `--force`), then removes config + disk |
@@ -160,10 +166,13 @@ names so upstream docs transfer.
 
 On a fresh machine the first `here`/`shell` run bootstraps automatically:
 build artifacts (guarded by `.lock-build`), file them, seed the starter
-config. `here` argument resolution: positional args (or `--`) are the command; else
+config; on a TTY the auto-created `default` env also asks which rootfs
+flavor to boot (answered silently by global `rootfs` otherwise).
+`here` argument resolution: positional args (or `--`) are the command; else
 `--agent`, else config `agent` (`claude-code` → `claude`; unknown names run
 verbatim — they must exist in the guest, and rc 127 prints a pointed hint).
-Flag > env > global > built-in (2G / 4 cores / 8G).
+Flag > env > global > built-in (2G / 4 cores / 8G; flavor: `--rootfs` >
+env `rootfs` > global `rootfs` > debian).
 
 ### `clankerbox doctor` check set
 
@@ -182,8 +191,12 @@ directory, safe to `rm -rf`:
 
 ```
 current                 # text file: active version hash (atomic mv)
-versions/<hash>/        # vmlinux rootfs.squashfs initrd.cpio
+versions/<hash>/        # vmlinux rootfs-debian.squashfs
+                        # rootfs-arch.squashfs initrd.cpio
                         #   hash = sha256 over the embedded build recipes
+                        #   (one version carries every rootfs flavor;
+                        #   versions predating the split hold a plain
+                        #   rootfs.squashfs, used for debian)
 envs/<name>/            # disk.qcow2 (persistent upper) + meta (base pin, created)
 runs/<id>/              # disk.img (ephemeral) exec.sh exitcode live(lock)
 lock-<env>.lock         # per-env flock; .lock-build (outside the env namespace) guards builds + prune
@@ -323,7 +336,7 @@ protocol.
   9p mounts, so switch_root wedged shutdown); systemd's clean shutdown
   unmounts them, which is what makes the exitcode→S5 dance safe.
 
-### Guest boot (`builder/squashfs-postinstall.sh`)
+### Guest boot (`builder/guest-shape.sh`, per-distro hooks)
 
 - systemd (`systemd-sysv`), root autologin on ttyS0 via `agetty`; **root's
   login shell is `/usr/local/bin/clankerbox-entry`** (the `sed` that
@@ -350,8 +363,11 @@ protocol.
 - fstab mounts both 9p tags with `nofail` (hand-crafted qemu invocations
   boot anyway); **no `_netdev`** — 9p rides virtio-mmio, offline runs have
   no NIC to wait on. `eth0` comes from vmgate's gateway via DHCP
-  (`net.ifnames=0` on the cmdline keeps the name on mmio); `resolv.conf`
-  is managed by dhclient over that gateway. `/etc/profile.d/clankerbox.sh`
+  (`net.ifnames=0` on the cmdline keeps the name on mmio); the DHCP
+  client is per-flavor: ifupdown/dhclient on Debian,
+  systemd-networkd (`UseDNS=true` puts the gateway resolver in
+  `resolv.conf`) on Arch, whose boot-critical units (udevd, networkd)
+  are linked into wants by the bake. `/etc/profile.d/clankerbox.sh`
   exports `CLANKERBOX_SHARED=/shared` for interactive shells.
 
 ### Networking plane
@@ -394,7 +410,8 @@ Deferred (M4): seccomp profile for qemu, netns isolation, artifact signing,
 
 ### M1 — artifact build + hello-VM ✅ complete
 
-- [x] `builder/Dockerfile` (four stages) + `cmd/clankerbox/build.go`: kernel
+- [x] `builder/Dockerfile` (four stages then; five with the Arch rootfs
+      split) + `cmd/clankerbox/build.go`: kernel
       from git (cached source + ccache), mmdebstrap squashfs root, static
       e2fsprogs from source, initramfs; recipe-content hash for filing.
 - [x] Distribution: `go install` of the single binary; first run bootstraps
@@ -463,7 +480,33 @@ Deferred (M4): seccomp profile for qemu, netns isolation, artifact signing,
       from the monitor mux).
 - [ ] docs site.
 
-## Test matrix
+### Rootfs flavors — prototype branch (Debian + Arch)
+
+- [x] one build files both roots (`rootfs-debian.squashfs`,
+      `rootfs-arch.squashfs`); first-start wizard seeds the default env's
+      flavor (TTY; silent default otherwise); `env create --rootfs`,
+      `here/shell --rootfs`, env/global config layering (flag > env >
+      global > debian) — all wired and exercised in the battery below.
+- [x] **Arch boots** (TCG, real boots): fresh-store bootstrap built both
+      flavors and booted Debian (rc 7, re-run rc 3 no rebuild); `env
+      create archy --rootfs arch` then booted — console shows
+      `PRETTY_NAME="Arch Linux"`, 9p share mounted (`shared=ok`), exit
+      code propagates (rc 9). The squashfs is kernel-free (`unsquashfs -l`
+      has no vmlinuz/modules).
+- [x] **Arch network plane proven** with application data: with a (fake-
+      keys) `vpn` conf + a `[[network.service]]` fixture, the Arch guest
+      got a systemd-networkd DHCP lease (`10.0.2.15/24`, `proto dhcp`,
+      `default via 10.0.2.2`), and `curl` from the guest to
+      `10.0.2.2:19999` spliced through vmgate to a host listener
+      (vmgate log `service: tcp forward`; the response reached curl).
+      WG-tunnel egress itself is the M2-proven path, unchanged by flavor.
+- [x] run-level override boot: arch env booted `--rootfs debian` shows
+      `ID=debian` (rc 0).
+- [x] pre-flavor version dirs keep working: resolveArtifactsFor falls
+      back to `rootfs.squashfs` for debian; doctor WARNs only the missing
+      `arch` flavor there (demonstrated against a faked old version dir).
+
+### Test matrix
 
 - **Fast battery** (no boot): doctor, env CRUD, help, config validation.
   Runs on every change.

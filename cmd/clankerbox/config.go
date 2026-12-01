@@ -14,6 +14,7 @@ import (
 
 type Config struct {
 	DefaultEnv string   `toml:"default_env,omitempty"` // env used when -e is not given
+	Rootfs     string   `toml:"rootfs"`                // guest distro: debian | arch
 	Memory     string   `toml:"memory"`                // qemu -m, e.g. "2G"
 	SMP        int      `toml:"smp"`                   // qemu -smp
 	Disk       string   `toml:"disk"`                  // upper disk virtual size, e.g. "8G"
@@ -109,6 +110,7 @@ func configPath() string { return filepath.Join(configDir(), "config.toml") }
 
 func loadConfig() (*Config, error) {
 	cfg := &Config{
+		Rootfs: rootfsFlavors[0],
 		Memory: "2G",
 		SMP:    4,
 		Disk:   "8G",
@@ -126,6 +128,12 @@ func loadConfig() (*Config, error) {
 	}
 	if _, err := decodeTOML(path, cfg); err != nil {
 		return nil, err
+	}
+	if cfg.Rootfs == "" {
+		cfg.Rootfs = rootfsFlavors[0]
+	}
+	if !validRootfs(cfg.Rootfs) {
+		return nil, fmt.Errorf("%s: rootfs %q must be one of: %s", path, cfg.Rootfs, strings.Join(rootfsFlavors, ", "))
 	}
 	if cfg.Memory == "" || cfg.SMP <= 0 {
 		return nil, fmt.Errorf("%s: memory and smp must be set", path)

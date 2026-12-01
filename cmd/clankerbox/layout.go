@@ -15,8 +15,10 @@ import (
 //
 //	~/.local/share/clankerbox/
 //	  current                 active version hash
-//	  versions/<hash>/        vmlinux rootfs.squashfs initrd.cpio
-//	                          (hash = sha256 over the embedded build recipes)
+//	  versions/<hash>/        vmlinux rootfs-debian.squashfs
+//	                          rootfs-arch.squashfs initrd.cpio
+//	                          (hash = sha256 over the embedded build recipes;
+//	                          one version carries every rootfs flavor)
 //	  envs/<name>/            disk.qcow2 (persistent upper) + meta (base pin)
 //	  runs/<id>/              disk.img exec.sh exitcode live(lock)
 //	  lock-<env>.lock         per-env flock; .lock-build guards builds/prune
@@ -58,25 +60,47 @@ type artifacts struct {
 	Initrd string
 }
 
-func resolveArtifacts() (*artifacts, error) {
+// rootfsFlavors are the guest distributions a version can boot; the first
+// is the product default everywhere a flavor is not chosen (the fallback
+// sites below all read rootfsFlavors[0], so the literal lives only here).
+var rootfsFlavors = []string{"debian", "arch"}
+
+func validRootfs(s string) bool {
+	for _, f := range rootfsFlavors {
+		if s == f {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveArtifacts(flavor string) (*artifacts, error) {
 	h, err := currentVersion()
 	if err != nil {
 		return nil, err
 	}
-	return resolveArtifactsFor(h)
+	return resolveArtifactsFor(h, flavor)
 }
 
 // resolveArtifactsOK is the non-fatal probe doctor uses.
-func resolveArtifactsOK() (*artifacts, bool) {
-	a, err := resolveArtifacts()
+func resolveArtifactsOK(flavor string) (*artifacts, bool) {
+	a, err := resolveArtifacts(flavor)
 	return a, err == nil
 }
 
-func resolveArtifactsFor(hash string) (*artifacts, error) {
+func resolveArtifactsFor(hash, flavor string) (*artifacts, error) {
+	if !validRootfs(flavor) {
+		return nil, fmt.Errorf("unknown rootfs flavor %q (have: %s)", flavor, strings.Join(rootfsFlavors, ", "))
+	}
 	a := &artifacts{Hash: hash, Dir: filepath.Join(dataDir(), "versions", hash)}
 	a.Kernel = filepath.Join(a.Dir, "vmlinux")
-	a.Rootfs = filepath.Join(a.Dir, "rootfs.squashfs")
+	a.Rootfs = filepath.Join(a.Dir, "rootfs-"+flavor+".squashfs")
 	a.Initrd = filepath.Join(a.Dir, "initrd.cpio")
+	// pre-flavor versions (built before rootfs-arch existed) only carry
+	// rootfs.squashfs; env pins to those keep booting Debian.
+	if flavor == "debian" && !fileExists(a.Rootfs) {
+		a.Rootfs = filepath.Join(a.Dir, "rootfs.squashfs")
+	}
 	for _, p := range []string{a.Kernel, a.Rootfs, a.Initrd} {
 		if !fileExists(p) {
 			return nil, fmt.Errorf("artifact %s missing from version %s: run clankerbox update, or rebase this env", p, hash)

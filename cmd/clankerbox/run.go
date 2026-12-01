@@ -74,6 +74,7 @@ func runFlags() []cli.Flag {
 		&cli.StringFlag{Name: "memory", Usage: "override config memory, e.g. 2G"},
 		&cli.IntFlag{Name: "smp", Usage: "override config core count"},
 		&cli.StringFlag{Name: "disk", Usage: "upper size for --ephemeral runs (env disks keep their created size)"},
+		&cli.StringFlag{Name: "rootfs", Usage: "guest distro for this run (debian, arch); overrides env and config"},
 		&cli.BoolFlag{Name: "no-net", Usage: "start the VM without a NIC"},
 		&cli.BoolFlag{Name: "ephemeral", Usage: "throwaway guest state instead of the env's persistent disk"},
 	}
@@ -88,8 +89,17 @@ func envForRun(cmd *cli.Command, cfg *Config) (string, *Config, error) {
 	if err := ensureArtifacts(); err != nil {
 		return "", nil, err
 	}
+	// The --rootfs flag must land in cfg BEFORE ensureEnv snapshots the
+	// default env, so a first run with `--rootfs arch` seeds the default
+	// env with arch (and the flavor prompt defaults to it).
+	if v := cmd.String("rootfs"); v != "" {
+		if !validRootfs(v) {
+			return "", nil, fmt.Errorf("--rootfs must be one of: %s", strings.Join(rootfsFlavors, ", "))
+		}
+		cfg.Rootfs = v
+	}
 	name := envNameFor(cmd, cfg)
-	if err := ensureEnv(name, cfg); err != nil {
+	if err := ensureEnv(name, cfg, cmd.IsSet("rootfs")); err != nil {
 		return "", nil, err
 	}
 	ec, err := loadEnvConfig(name)
@@ -116,6 +126,9 @@ func applyOverrides(cmd *cli.Command, cfg *Config) error {
 	}
 	if v := cmd.String("disk"); v != "" {
 		cfg.Disk = v
+	}
+	if v := cmd.String("rootfs"); v != "" {
+		cfg.Rootfs = v // already validated earlier in envForRun
 	}
 	if cmd.Bool("no-net") {
 		cfg.Network.Disable = true
@@ -146,7 +159,7 @@ func runAndExit(ctx context.Context, cfg *Config, envName string, cmdline []stri
 }
 
 func boot(ctx context.Context, cfg *Config, envName string, cmdline []string, ephemeral bool) (int, error) {
-	arts, diskFormat, err := artifactsForEnv(envName, ephemeral)
+	arts, diskFormat, err := artifactsForEnv(envName, ephemeral, cfg.Rootfs)
 	if err != nil {
 		return 0, err
 	}

@@ -26,6 +26,7 @@ import (
 
 type EnvConfig struct {
 	Agent       string   `toml:"agent,omitempty"`
+	Rootfs      string   `toml:"rootfs,omitempty"` // guest distro override (debian | arch)
 	Memory      string   `toml:"memory,omitempty"`
 	SMP         int      `toml:"smp,omitempty"`
 	Disk        string   `toml:"disk,omitempty"`
@@ -38,6 +39,9 @@ type EnvConfig struct {
 // validate checks the hand-editable per-env fields; empty means unset and
 // inherits the global config.
 func (e *EnvConfig) validate() error {
+	if e.Rootfs != "" && !validRootfs(e.Rootfs) {
+		return fmt.Errorf("rootfs %q must be one of: %s", e.Rootfs, strings.Join(rootfsFlavors, ", "))
+	}
 	if e.Memory != "" {
 		b, err := parseSize(e.Memory)
 		if err != nil {
@@ -167,6 +171,9 @@ func mergeEnv(cfg *Config, ec *EnvConfig) *Config {
 	if ec.Agent != "" {
 		out.Agent = ec.Agent
 	}
+	if ec.Rootfs != "" {
+		out.Rootfs = ec.Rootfs
+	}
 	if ec.Memory != "" {
 		out.Memory = ec.Memory
 	}
@@ -219,8 +226,10 @@ func envNameFor(cmd *cli.Command, cfg *Config) string {
 // `clankerbox here` works before anyone runs env create; named envs
 // always require an explicit create. The auto-created env snapshots the
 // global settings — later global config edits do NOT change it (the env
-// layer wins); that pinning is intentional.
-func ensureEnv(name string, cfg *Config) error {
+// layer wins); that pinning is intentional. flavorAsked reports a
+// --rootfs flag already resolved into cfg: the first-start wizard then
+// has nothing to ask.
+func ensureEnv(name string, cfg *Config, flavorAsked bool) error {
 	if envExists(name) {
 		return nil
 	}
@@ -242,7 +251,15 @@ func ensureEnv(name string, cfg *Config) error {
 	if envExists(name) {
 		return nil
 	}
-	ec := &EnvConfig{Agent: cfg.Agent, Memory: cfg.Memory, SMP: cfg.SMP, Disk: cfg.Disk}
+	ec := &EnvConfig{Agent: cfg.Agent, Rootfs: cfg.Rootfs, Memory: cfg.Memory, SMP: cfg.SMP, Disk: cfg.Disk}
+	// First-start flavor choice: the auto-created "default" env is what a
+	// fresh machine boots first, so that is where the rootfs preference
+	// gets asked (TTY only; config/flags answer it silently otherwise).
+	if !flavorAsked {
+		if w := newWizard(); w.tty {
+			ec.Rootfs = w.askRootfs("Rootfs for the default env", ec.Rootfs)
+		}
+	}
 	if err := saveEnvConfig(name, ec); err != nil {
 		return err
 	}
@@ -269,10 +286,11 @@ func createEnvDisk(name, size string) error {
 }
 
 // artifactsForEnv picks the version an env boots: its pinned base, or the
-// newest for ephemeral runs.
-func artifactsForEnv(name string, ephemeral bool) (*artifacts, string, error) {
+// newest for ephemeral runs; the flavor is resolved from config layers by
+// the caller (boot) and rides the merged cfg.
+func artifactsForEnv(name string, ephemeral bool, flavor string) (*artifacts, string, error) {
 	if ephemeral {
-		a, err := resolveArtifacts()
+		a, err := resolveArtifacts(flavor)
 		return a, "raw", err
 	}
 	meta, err := loadEnvMeta(name)
@@ -280,10 +298,10 @@ func artifactsForEnv(name string, ephemeral bool) (*artifacts, string, error) {
 		return nil, "", err
 	}
 	if meta == nil || meta.Base == "" {
-		a, err := resolveArtifacts()
+		a, err := resolveArtifacts(flavor)
 		return a, "qcow2", err
 	}
-	a, err := resolveArtifactsFor(meta.Base)
+	a, err := resolveArtifactsFor(meta.Base, flavor)
 	if err != nil {
 		return nil, "", err
 	}
