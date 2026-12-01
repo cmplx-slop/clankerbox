@@ -1,0 +1,119 @@
+#!/bin/busybox sh
+set -eu
+
+# clankerbox initramfs. Brings up the overlay root: read-only squashfs lower,
+# writable ext4 upper, and nothing else. With the from-source kernel everything
+# needed is built in; the modprobe lines are a no-op there and a lifeline when
+# booting a distro kernel whose drivers are modules.
+
+/bin/busybox --install -s /bin
+
+BB=/bin/busybox
+PATH=/bin
+
+mkdir -p /dev /proc /sys
+
+$BB mount -t devtmpfs devtmpfs /dev
+$BB mount -t proc proc /proc
+$BB mount -t sysfs sysfs /sys
+
+# wait for the virtual disks (virtio-mmio on the microvm machine)
+$BB modprobe virtio_blk 2>/dev/null || true
+$BB modprobe virtio_mmio 2>/dev/null || true
+i=0
+while [ ! -b /dev/vdb ] && [ "$i" -lt 300 ]; do
+    $BB sleep 0.1
+    i=$((i + 1))
+done
+[ -b /dev/vda ] && [ -b /dev/vdb ] || {
+    echo "clankerbox: /dev/vda or /dev/vdb never appeared" >&2
+    exec $BB sh
+}
+
+mkdir -p /lower /upper /newroot
+
+$BB modprobe squashfs 2>/dev/null || true
+$BB mount -t squashfs -o ro /dev/vda /lower
+
+# The upper is the environment's persistent state. Static e2fsprogs (see
+# e2fsprogs.sh) format a journaled ext4 — busybox's mke2fs applet silently
+# ignores -j, and a journal-less upper corrupts at the first lost in-flight
+# write. It is also on PATH as /bin/mke2fs: always call e2fsprogs by its
+# absolute /sbin path. tune2fs -l failing does NOT mean "unformatted": a
+# damaged superblock also reads as nothing, so the decision point is the
+# mount, and a reformat happens only when the superblock was unreadable at
+# boot AND e2fsck — which finds backup superblocks on its own — reports no
+# filesystem at all. A mount that survives e2fsck passes dies on its
+# journal (e2fsck is blind to the journal inode's own corruption) — strip
+# the journal, boot, re-journal next boot. Any other case keeps the disk
+# for forensics instead of being wiped.
+$BB modprobe ext4 2>/dev/null || true
+# tune2fs -l prints its version banner even on failure — gate on the
+# features line, which only a successful listing produces.
+feat=$(/sbin/tune2fs -l /dev/vdb 2>/dev/null | grep 'Filesystem features:' || true)
+if [ -n "$feat" ] && ! echo "$feat" | grep -q has_journal; then
+    echo "clankerbox: adding ext4 journal to the upper (one-time)" >&2
+    if /sbin/tune2fs -O has_journal /dev/vdb; then
+        # e2fsck after journaling clears the not-clean flag the journal-less
+        # era left stamped (the kernel warns "mounting unchecked fs" while
+        # it is set), and repairs damage the missing journal already did.
+        /sbin/e2fsck -f -y /dev/vdb || true
+    else
+        echo "clankerbox: journal migration failed, continuing without" >&2
+    fi
+fi
+if ! $BB mount -t ext4 /dev/vdb /upper; then
+    echo "clankerbox: upper mount failed, running e2fsck" >&2
+    rc=0
+    /sbin/e2fsck -f -y /dev/vdb || rc=$?
+    if ! $BB mount -t ext4 /dev/vdb /upper; then
+        if [ "$rc" -ge 8 ] && [ -z "$feat" ]; then
+            # rc>=8 alone is not "filesystem-less" (it is also e2fsck's
+            # I/O-error bucket) — only format when the superblock was
+            # already unreadable before e2fsck ever ran.
+            echo "clankerbox: no filesystem on the upper, formatting it" >&2
+            /sbin/mke2fs -q -F -t ext4 /dev/vdb && $BB mount -t ext4 /dev/vdb /upper || {
+                echo "clankerbox: could not format the upper. Shell below." >&2
+                exec $BB sh
+            }
+        else
+            echo "clankerbox: still not mountable, second e2fsck pass" >&2
+            rc=0
+            /sbin/e2fsck -f -y /dev/vdb || rc=$?
+            if ! $BB mount -t ext4 /dev/vdb /upper; then
+                # e2fsck never validates the journal's own inode: a gutted
+                # one reads clean through all five passes yet is fatal to
+                # the kernel mount ("no journal found"). Whatever a
+                # readable journal could still give back, the passes above
+                # have recovered. Stripping the feature costs only future
+                # journaling — the journal block at the top re-adds a
+                # fresh one next boot.
+                if /sbin/tune2fs -l /dev/vdb 2>/dev/null | grep -q has_journal; then
+                    echo "clankerbox: journal unusable, stripping it to boot" >&2
+                    /sbin/tune2fs -O ^has_journal /dev/vdb || \
+                        echo "clankerbox: journal strip failed" >&2
+                fi
+                $BB mount -t ext4 /dev/vdb /upper || {
+                    echo "clankerbox: upper has a filesystem but will not mount" \
+                         "(last e2fsck rc $rc); NOT reformatting — repair it on" \
+                         "the host instead. Shell below." >&2
+                    exec $BB sh
+                }
+            fi
+        fi
+    fi
+fi
+mkdir -p /upper/upper /upper/work
+
+$BB modprobe overlay 2>/dev/null || true
+$BB mount -t overlay overlay \
+    -o lowerdir=/lower,upperdir=/upper/upper,workdir=/upper/work \
+    /newroot
+
+# carry mounts into the new root before switching.
+mkdir -p /newroot/dev /newroot/proc /newroot/sys
+$BB mount --move /dev /newroot/dev
+$BB mount --move /proc /newroot/proc
+$BB mount --move /sys /newroot/sys
+
+exec $BB switch_root /newroot /sbin/init

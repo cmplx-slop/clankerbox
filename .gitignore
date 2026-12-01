@@ -1,0 +1,5 @@
+*.squashfs
+*.cpio
+vmlinux
+disk.img
+vpn.conf
